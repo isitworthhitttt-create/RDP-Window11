@@ -1,0 +1,141 @@
+
+name: Secure RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Configure Remote Desktop
+        shell: pwsh
+        run: |
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name 'fDenyTSConnections' -Value 0
+
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name 'UserAuthentication' -Value 1
+
+          Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
+
+          Get-Service TermService | Format-List Status, Name
+
+      - name: Configure RDP Account
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw "Configure the RDP_PASSWORD repository secret."
+          }
+
+          $securePass = ConvertTo-SecureString `
+            $env:RDP_PASSWORD -AsPlainText -Force
+
+          if (Get-LocalUser -Name 'RDP' -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name 'RDP' -Password $securePass
+          }
+          else {
+            New-LocalUser `
+              -Name 'RDP' `
+              -Password $securePass `
+              -AccountNeverExpires
+          }
+
+          Add-LocalGroupMember `
+            -Group 'Remote Desktop Users' `
+            -Member 'RDP' `
+            -ErrorAction SilentlyContinue
+
+      - name: Install Tailscale
+        shell: pwsh
+        run: |
+          $installerPath = Join-Path $env:TEMP 'tailscale.msi'
+
+          $tsUrl = 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi'
+
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+
+          $process = Start-Process msiexec.exe `
+            -ArgumentList "/i `"$installerPath`" /quiet /norestart" `
+            -Wait -PassThru
+
+          Remove-Item $installerPath -Force
+
+          if ($process.ExitCode -notin @(0, 3010)) {
+            throw "Tailscale installation failed: $($process.ExitCode)"
+          }
+
+      - name: Connect Tailscale
+        shell: pwsh
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTH_KEY)) {
+            throw "Configure the TAILSCALE_AUTH_KEY repository secret."
+          }
+
+          $ts = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+
+          if (-not (Test-Path $ts)) {
+            throw "Tailscale executable not found."
+          }
+
+          & $ts up `
+            --authkey="$env:TAILSCALE_AUTH_KEY" `
+            --hostname="gh-runner-$env:GITHUB_RUN_ID"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tailscale connection failed."
+          }
+
+      - name: Verify Tailscale and RDP
+        shell: pwsh
+        run: |
+          $ts = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+
+          $tsIP = $null
+
+          for ($i = 0; $i -lt 20; $i++) {
+            $tsIP = (& $ts ip -4 | Select-Object -First 1)
+
+            if ($tsIP) {
+              break
+            }
+
+            Start-Sleep -Seconds 5
+          }
+
+          if (-not $tsIP) {
+            throw "No Tailscale IP assigned."
+          }
+
+          $service = Get-Service TermService
+
+          if ($service.Status -ne 'Running') {
+            Start-Service TermService
+          }
+
+          Write-Host "Tailscale IP assigned successfully."
+          Write-Host "RDP service: Running"
+
+          "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      - name: Maintain Session
+        shell: pwsh
+        run: |
+          Write-Host "RDP session initialized."
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+          Write-Host "Username: RDP"
+          Write-Host "Credentials are stored as GitHub secrets."
+
+          while ($true) {
+            Write-Host "[$(Get-Date)] Session active"
+            Start-Sleep -Seconds 300
+          }
+          
